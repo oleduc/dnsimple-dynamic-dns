@@ -21,14 +21,13 @@ class DNSUpdater:
         results = []
         current_page = 1
         total_pages = 1
-        current_response = None
 
-        while not current_response or current_response.pagination.current_page <= total_pages:
+        while current_page <= total_pages:
             try:
                 current_response = api_call(current_page)
                 total_pages = current_response.pagination.total_pages
-                current_page += 1
                 results.extend(current_response.data)
+                current_page += 1
             except Exception as e:
                 logging.error(f"API call failed: {e}")
                 break
@@ -128,4 +127,5 @@ def main():
     except KeyboardInterrupt:
         logging.info("Script terminated by user.")
 
-main()
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,82 @@
+name: Release Docker Image
+
+on:
+  release:
+    types: [published]
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      
+    - name: Set up QEMU
+      uses: docker/setup-qemu-action@v3
+      
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v3
+      
+    - name: Login to Docker Hub
+      uses: docker/login-action@v3
+      with:
+        username: ${{ secrets.DOCKERHUB_USERNAME }}
+        password: ${{ secrets.DOCKERHUB_TOKEN }}
+        
+    - name: Build test image
+      uses: docker/build-push-action@v5
+      with:
+        context: .
+        platforms: linux/amd64
+        push: false
+        tags: dnsimple-dynamic-dns:test
+        cache-from: type=gha
+        cache-to: type=gha,mode=max
+        
+    - name: Test imports
+      run: |
+        docker run --rm dnsimple-dynamic-dns:test python -c "
+        from dnsimple import Client
+        from dnsimple.struct import ZoneRecordUpdateInput
+        print('✅ Import test successful - dnsimple 6.1.0 is compatible')
+        "
+        
+    - name: Test syntax
+      run: |
+        docker run --rm dnsimple-dynamic-dns:test python -m py_compile main.py
+        echo "✅ Syntax check passed successfully"
+        
+    - name: Run unit tests
+      run: |
+        docker run --rm dnsimple-dynamic-dns:test python -m pytest test_main.py -v --tb=short
+        echo "✅ Unit tests passed successfully"
+        
+    - name: Extract version from tag
+      id: version
+      run: |
+        # Remove 'v' prefix if present (e.g., v1.2.3 -> 1.2.3)
+        VERSION=${GITHUB_REF#refs/tags/}
+        VERSION=${VERSION#v}
+        echo "version=${VERSION}" >> $GITHUB_OUTPUT
+        echo "Version: ${VERSION}"
+        
+    - name: Build and push Docker image (multi-platform)
+      uses: docker/build-push-action@v5
+      with:
+        context: .
+        platforms: linux/amd64,linux/arm64
+        push: true
+        tags: |
+          oleduc/dnsimple-dynamic-dns:${{ steps.version.outputs.version }}
+          oleduc/dnsimple-dynamic-dns:latest
+        cache-from: type=gha
+        cache-to: type=gha,mode=max
+        
+    - name: Update Docker Hub description
+      uses: peter-evans/dockerhub-description@v4
+      with:
+        username: ${{ secrets.DOCKERHUB_USERNAME }}
+        password: ${{ secrets.DOCKERHUB_TOKEN }}
+        repository: oleduc/dnsimple-dynamic-dns
+        readme-filepath: ./README.md
