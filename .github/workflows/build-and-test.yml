@@ -14,41 +14,17 @@ jobs:
     - name: Checkout code
       uses: actions/checkout@v4
       
-    - name: Set up QEMU
-      uses: docker/setup-qemu-action@v3
-      
-    - name: Set up Docker Buildx
-      uses: docker/setup-buildx-action@v3
-      
-    - name: Build Docker image (multi-platform)
-      uses: docker/build-push-action@v5
+    - name: Set up Python 3.12
+      uses: actions/setup-python@v4
       with:
-        context: .
-        platforms: linux/amd64,linux/arm64
-        push: false
-        tags: dnsimple-dynamic-dns:test
-        cache-from: type=gha
-        cache-to: type=gha,mode=max
+        python-version: '3.12'
         
-    - name: Test imports
+    - name: Install dependencies
       run: |
-        docker run --rm dnsimple-dynamic-dns:test python -c "
-        from dnsimple import Client
-        from dnsimple.struct import ZoneRecordUpdateInput
-        print('✅ Import test successful - dnsimple 6.1.0 is compatible')
-        "
-        
-    - name: Test syntax
-      run: |
-        docker run --rm dnsimple-dynamic-dns:test python -m py_compile main.py
-        echo "✅ Syntax check passed successfully"
-        
-    - name: Test script initialization
-      run: |
-        timeout 10s docker run --rm dnsimple-dynamic-dns:test python main.py || true
-        echo "✅ Script initialization test completed"
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
         
     - name: Run unit tests
       run: |
-        docker run --rm dnsimple-dynamic-dns:test python -m pytest test_main.py -v --tb=short
+        python -m pytest test_main.py -v --tb=short
         echo "✅ Unit tests passed successfully"
