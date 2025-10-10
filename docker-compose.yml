@@ -1,7 +1,7 @@
 version: '3.8'
 services:
   dnsimple-dynamic-dns:
-    image: python:3.11-alpine  # Use the image name you used in 'docker build'
+    image: python:3.12-alpine  # Use the image name you used in 'docker build'
     build:
       context: .  # Docker build context (the directory containing your Dockerfile and source code)
       dockerfile: Dockerfile  # Specify the name of your Dockerfile
