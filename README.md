@@ -3,68 +3,90 @@
 https://hub.docker.com/r/oleduc/dnsimple-dynamic-dns
 
 ## Description
-This project provides a dynamic DNS updater script that automatically updates DNS records on DNSimple based on the current external IP address of the host it's running on. Designed to run in a Docker or Podman container for easy deployment, it ensures that your DNS records always point to the correct IP address, which is especially useful for home servers, IoT devices, or any instance where the IP address may change frequently.
-Prerequisites
 
- - Docker or Podman
- - Docker Compose (optional, for convenience)
- - Python 3.9 or later (if running outside of Docker)
+A dynamic DNS updater that automatically keeps DNSimple A records in sync with the current external IP address of the host it runs on. Ideal for home servers, IoT devices, or any setup where the public IP changes frequently.
+
+## Prerequisites
+
+- Docker or Podman
+- Docker Compose (optional)
+- Python 3.13 or later (only if running outside of Docker)
 
 ## Getting Started
-1. Clone the Repository
 
-To get started, clone this repository to your local machine:
-sh
-```
+### 1. Clone the repository
+
+```sh
 git clone https://github.com/oleduc/dnsimple-dynamic-dns.git
 cd dnsimple-dynamic-dns
 ```
 
-2. Configuration
+### 2. Configure
 
-Before running the script, you need to set up your configuration:
- - Navigate to the config directory within the cloned repository.
- - If there is no config.yml present, copy the provided example_config.yml to config.yml.
- - Edit config.yml with your DNSimple API token, account ID, and specify the DNS zones and records you wish to automatically update.
+Create a `config/` directory and copy the example:
 
-Important: The script requires a properly configured config.yml file to function correctly.
-
-3. Build and Run with Docker
-
-To build the Docker image, execute:
-sh
+```sh
+mkdir -p config
+cp example_config.yml config/config.yml
 ```
+
+Edit `config/config.yml` with your DNSimple API token, account ID, and the DNS zones and records to keep updated. If no config is found on startup, the script copies the example automatically and exits with instructions.
+
+### 3. Run with Docker Compose
+
+```sh
+docker compose up -d
+```
+
+To stop:
+
+```sh
+docker compose down
+```
+
+### 4. Run with Docker directly
+
+```sh
 docker build -t dnsimple-dynamic-dns .
-```
-
-To run the Docker container and mount the config directory:
-sh
-```
 docker run -d -v $(pwd)/config:/config dnsimple-dynamic-dns
 ```
 
-4. Using Docker Compose
+## Configuration reference
 
-For convenience, you can use Docker Compose to manage the build and run process:
-sh
-```
-docker-compose up --build -d
+| Key | Description | Example |
+|-----|-------------|---------|
+| `account_id` | DNSimple account ID | `123456` |
+| `api_token` | DNSimple API access token | `abc123...` |
+| `update_frequency_seconds` | How often to check and update (seconds) | `600` |
+| `ip_service_url` | URL returning the current public IP as plain text | `https://api.ipify.org` |
+| `zones` | List of DNS zones with records to update | see below |
+
+Each zone entry has a `name` (e.g. `example.com`) and a list of `records`. Use `name: ""` for the root domain record.
+
+```yaml
+zones:
+  - name: "example.com"
+    records:
+      - name: ""       # root domain → example.com
+      - name: "www"    # → www.example.com
+      - name: "home"   # → home.example.com
 ```
 
-To stop the service:
-sh
-```
-docker-compose down
-```
+## Error handling
 
-## Customizing the Script
-The script can be customized by modifying the config.yml file. For advanced customizations, you may also edit the Python script to add or modify functionality. Please ensure you're familiar with Python and the DNSimple API before making any changes.
+- DNSimple requests time out after 10 seconds. Timeouts, connection errors, rate limiting (429) and server errors (5xx) are retried up to 4 times with exponential backoff, honouring the `Retry-After` header when present.
+- If an update still fails, or the public IP can't be fetched, the error is logged and the update is attempted again after `update_frequency_seconds`.
 
 ## Troubleshooting
-If you encounter issues, first verify that your config.yml file is correctly configured with your DNSimple credentials and target DNS records. Ensure that the Docker container has network access and can reach the DNSimple API and the external IP address resolution service.
+
+- Verify `config/config.yml` contains correct DNSimple credentials and zone/record names.
+- Ensure the container has outbound network access to DNSimple's API and the IP resolution service.
+- Inspect container logs: `docker logs <container_name>`
 
 ## Contributing
-Contributions to dnsimple-dynamic-dns are welcome! If you have improvements or bug fixes, please fork the repository and submit a pull request. For major changes, please open an issue first to discuss what you would like to change.
+
+Contributions are welcome. For major changes, please open an issue first to discuss what you'd like to change.
 
 ## License
-This project is open-source and available under the MIT License.
+
+This project is open-source under the MIT License.
