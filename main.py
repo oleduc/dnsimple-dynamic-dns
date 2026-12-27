@@ -7,8 +7,36 @@ import logging
 from typing import List, Dict, Any, Callable
 from dnsimple import Client
 from dnsimple.struct import ZoneRecordUpdateInput
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+
+REQUEST_TIMEOUT_SECONDS = 10
+MAX_RETRIES = 4
+RETRY_BACKOFF_FACTOR = 0.5
+
+
+class TimeoutHTTPAdapter(HTTPAdapter):
+    """Applies a default timeout, since the DNSimple client never sets one."""
+
+    def send(self, request, timeout=None, **kwargs):
+        return super().send(request, timeout=timeout or REQUEST_TIMEOUT_SECONDS, **kwargs)
+
+
+def create_dnsimple_client(api_token: str) -> Client:
+    """Creates a DNSimple client that times out and retries transient failures."""
+    client = Client(access_token=api_token)
+    retry = Retry(
+        total=MAX_RETRIES,
+        backoff_factor=RETRY_BACKOFF_FACTOR,
+        status_forcelist=[429, 500, 502, 503, 504],
+        # PATCH is not retried by default; it is safe here because setting the same IP twice is idempotent.
+        allowed_methods=['GET', 'PATCH'],
+        raise_on_status=False,
+    )
+    client.session.mount(client.base_url, TimeoutHTTPAdapter(max_retries=retry))
+    return client
 
 
 class DNSUpdater:
@@ -23,21 +51,17 @@ class DNSUpdater:
         total_pages = 1
 
         while current_page <= total_pages:
-            try:
-                current_response = api_call(current_page)
-                total_pages = current_response.pagination.total_pages
-                results.extend(current_response.data)
-                current_page += 1
-            except Exception as e:
-                logging.error(f"API call failed: {e}")
-                break
+            current_response = api_call(current_page)
+            total_pages = current_response.pagination.total_pages
+            results.extend(current_response.data)
+            current_page += 1
 
         return results
 
     def get_current_external_ip(self, ip_service_url: str) -> str:
         """Fetches the current public IP address."""
         try:
-            public_ip_response = requests.get(ip_service_url)
+            public_ip_response = requests.get(ip_service_url, timeout=REQUEST_TIMEOUT_SECONDS)
             public_ip_response.raise_for_status()  # Raises an exception for 4XX/5XX errors
             return public_ip_response.text
         except requests.RequestException as e:
@@ -58,11 +82,10 @@ class DNSUpdater:
         if self.current_public_ip == public_ip:
             logging.info("Public IP has not changed. Skipping DNS update.")
             return
-        else:
-            self.current_public_ip = public_ip
 
-        dnsimple_client = Client(access_token=self.config['api_token'])
+        dnsimple_client = create_dnsimple_client(self.config['api_token'])
         zones = self.collect_pages(lambda page: dnsimple_client.zones.list_zones(self.config['account_id'], page=page))
+        all_updates_succeeded = True
 
         for zone in zones:
             try:
@@ -71,8 +94,13 @@ class DNSUpdater:
                 logging.warning(e)
                 continue
 
-            records = self.collect_pages(
-                lambda page: dnsimple_client.zones.list_records(self.config['account_id'], zone.name, page=page))
+            try:
+                records = self.collect_pages(
+                    lambda page: dnsimple_client.zones.list_records(self.config['account_id'], zone.name, page=page))
+            except Exception as e:
+                logging.error(f"Failed to list DNS records for {zone.name}: {e}")
+                all_updates_succeeded = False
+                continue
 
             for record in records:
                 config_records = [config_record for config_record in configured_zone['records']
@@ -91,8 +119,15 @@ class DNSUpdater:
                         logging.info(f"Updated DNS record for {record.name}.{zone.name} to IP {public_ip}.")
                     else:
                         logging.error(f"Failed to update DNS record for {record.name}.{zone.name}.")
+                        all_updates_succeeded = False
                 except Exception as e:
                     logging.error(f"Exception updating DNS record for {record.name}.{zone.name}: {e}")
+                    all_updates_succeeded = False
+
+        if all_updates_succeeded:
+            self.current_public_ip = public_ip
+        else:
+            logging.warning("Some DNS updates failed. They will be retried on the next cycle.")
 
 
 def load_or_initialize_config():
@@ -122,7 +157,10 @@ def main():
 
     try:
         while True:
-            updater.update_dns_records()
+            try:
+                updater.update_dns_records()
+            except Exception:
+                logging.exception("DNS update failed. It will be retried on the next cycle.")
             time.sleep(config['update_frequency_seconds'])
     except KeyboardInterrupt:
         logging.info("Script terminated by user.")

@@ -1,9 +1,14 @@
+import functools
+import json
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
 import pytest
-import os
-import shutil
-import yaml
 import requests
-from unittest.mock import Mock, patch, mock_open, MagicMock
+from dnsimple import Client, DNSimpleException
+from unittest.mock import Mock, patch, mock_open
+import main as main_module
 from main import DNSUpdater, load_or_initialize_config, main
 
 
@@ -85,12 +90,12 @@ class TestDNSUpdater:
         assert result == ['item1', 'item2', 'item3', 'item4', 'item5']
     
     def test_collect_pages_api_exception(self, dns_updater):
-        """Test collect_pages when API call raises an exception."""
+        """Test collect_pages propagates errors instead of returning partial results."""
         mock_api_call = Mock(side_effect=Exception("API Error"))
         
-        result = dns_updater.collect_pages(mock_api_call)
+        with pytest.raises(Exception, match="API Error"):
+            dns_updater.collect_pages(mock_api_call)
         
-        assert result == []
         mock_api_call.assert_called_once_with(1)
     
     @patch('requests.get')
@@ -104,7 +109,7 @@ class TestDNSUpdater:
         ip = dns_updater.get_current_external_ip('https://api.ipify.org')
         
         assert ip == '203.0.113.42'
-        mock_get.assert_called_once_with('https://api.ipify.org')
+        mock_get.assert_called_once_with('https://api.ipify.org', timeout=main_module.REQUEST_TIMEOUT_SECONDS)
         mock_response.raise_for_status.assert_called_once()
     
     @patch('requests.get')
@@ -283,14 +288,174 @@ class TestDNSUpdater:
         
         mock_client_instance.zones.list_records.side_effect = mock_list_records
         
-        # Mock failed update response
-        mock_update_response = Mock()
-        mock_update_response.http_response.status_code = 400
-        mock_client_instance.zones.update_record.return_value = mock_update_response
+        # The real client raises on error statuses rather than returning them
+        mock_client_instance.zones.update_record.side_effect = DNSimpleException(message='Validation failed')
         
         dns_updater.update_dns_records()
         
         mock_client_instance.zones.update_record.assert_called_once()
+        assert dns_updater.current_public_ip is None
+
+
+class FakeDNSimple:
+    """Local HTTP server standing in for DNSimple and the public IP service."""
+
+    RECORD_PAGES = {
+        '1': [{'id': 10, 'type': 'A', 'name': ''}, {'id': 11, 'type': 'MX', 'name': ''}],
+        '2': [{'id': 12, 'type': 'A', 'name': 'www'}, {'id': 13, 'type': 'A', 'name': 'unmanaged'}],
+    }
+
+    def __init__(self):
+        self.public_ip = '203.0.113.42'
+        self.requests = []
+        self.updates = []
+        self.failures = []
+        self.delay = 0
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def handle_request(self):
+                body = self.rfile.read(int(self.headers.get('Content-Length') or 0))
+                status, headers, payload = fake.respond(self.command, self.path, self.headers, body)
+                self.send_response(status)
+                for name, value in headers.items():
+                    self.send_header(name, value)
+                self.send_header('Content-Length', str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            do_GET = do_PATCH = handle_request
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.url = f'http://127.0.0.1:{self.server.server_port}'
+        threading.Thread(target=self.server.serve_forever, args=(0.01,), daemon=True).start()
+
+    def fail(self, method, path_part, status, times=1, headers=None):
+        self.failures.append({'method': method, 'path_part': path_part, 'status': status,
+                              'times': times, 'headers': headers or {}})
+
+    def respond(self, method, path, headers, body):
+        if path == '/ip':
+            return 200, {}, self.public_ip.encode()
+
+        self.requests.append((method, path, headers['Authorization'], time.monotonic()))
+        time.sleep(self.delay)
+        rate_limit = {'X-RateLimit-Limit': '2400', 'X-RateLimit-Remaining': '2399', 'X-RateLimit-Reset': '1'}
+
+        for failure in self.failures:
+            if failure['times'] and failure['method'] == method and failure['path_part'] in path:
+                failure['times'] -= 1
+                return failure['status'], {**rate_limit, **failure['headers']}, b'{"message": "error"}'
+
+        if method == 'PATCH':
+            self.updates.append((path, json.loads(body)))
+            payload = {'data': {'id': 1}}
+        elif '/records' in path:
+            page = '2' if 'page=2' in path else '1'
+            payload = {'data': self.RECORD_PAGES[page], 'pagination': {'total_pages': 2}}
+        else:
+            payload = {'data': [{'id': 1, 'name': 'example.com'}], 'pagination': {'total_pages': 1}}
+        return 200, rate_limit, json.dumps(payload).encode()
+
+
+class TestDNSimpleIntegration:
+    """Runs the updater through the real dnsimple client, faking only the server."""
+
+    EXPECTED_UPDATES = [
+        ('/v2/1/zones/example.com/records/10', {'content': '203.0.113.42'}),
+        ('/v2/1/zones/example.com/records/12', {'content': '203.0.113.42'}),
+    ]
+
+    @pytest.fixture
+    def api(self, monkeypatch):
+        fake = FakeDNSimple()
+        monkeypatch.setenv('NO_PROXY', '127.0.0.1')
+        monkeypatch.setenv('no_proxy', '127.0.0.1')
+        monkeypatch.setattr(main_module, 'Client', functools.partial(Client, base_url=fake.url))
+        monkeypatch.setattr(main_module, 'RETRY_BACKOFF_FACTOR', 0)
+        yield fake
+        fake.server.shutdown()
+        fake.server.server_close()
+
+    @pytest.fixture
+    def updater(self, api):
+        return DNSUpdater({
+            'account_id': 1,
+            'api_token': 'token',
+            'ip_service_url': f'{api.url}/ip',
+            'zones': [{'name': 'example.com', 'records': [{'name': ''}, {'name': 'www'}]}],
+        })
+
+    def test_updates_only_configured_a_records(self, api, updater):
+        updater.update_dns_records()
+
+        assert api.updates == self.EXPECTED_UPDATES
+        assert {request[2] for request in api.requests} == {'Bearer token'}
+        assert updater.current_public_ip == '203.0.113.42'
+
+    def test_successful_update_is_not_repeated(self, api, updater):
+        updater.update_dns_records()
+        updater.update_dns_records()
+
+        assert api.updates == self.EXPECTED_UPDATES
+
+    @pytest.mark.parametrize('status', [429, 500, 502, 503, 504])
+    @pytest.mark.parametrize('method, path_part', [('GET', '/zones?'), ('GET', '/records'), ('PATCH', '/records/10')])
+    def test_transient_error_is_retried_immediately(self, api, updater, method, path_part, status):
+        api.fail(method, path_part, status, times=2)
+
+        updater.update_dns_records()
+
+        assert api.updates == self.EXPECTED_UPDATES
+        assert updater.current_public_ip == '203.0.113.42'
+
+    def test_retry_after_header_is_honoured(self, api, updater):
+        api.fail('PATCH', '/records/10', 429, headers={'Retry-After': '1'})
+
+        updater.update_dns_records()
+
+        first, second = [request[3] for request in api.requests if request[1].endswith('/records/10')]
+        assert second - first >= 1
+
+    def test_client_error_is_not_retried_immediately(self, api, updater):
+        api.fail('PATCH', '/records/10', 400)
+
+        updater.update_dns_records()
+
+        assert len([request for request in api.requests if request[1].endswith('/records/10')]) == 1
+        assert api.updates == self.EXPECTED_UPDATES[1:]
+
+    @pytest.mark.parametrize('method, path_part', [('GET', '/records'), ('GET', 'page=2'), ('PATCH', '/records/10')])
+    def test_failed_update_is_retried_next_cycle(self, api, updater, method, path_part):
+        api.fail(method, path_part, 503, times=main_module.MAX_RETRIES + 1)
+
+        updater.update_dns_records()
+        assert updater.current_public_ip is None
+
+        api.updates.clear()
+        updater.update_dns_records()
+        assert api.updates == self.EXPECTED_UPDATES
+        assert updater.current_public_ip == '203.0.113.42'
+
+    def test_failed_zone_listing_is_retried_next_cycle(self, api, updater):
+        api.fail('GET', '/zones?', 503, times=main_module.MAX_RETRIES + 1)
+
+        with pytest.raises(DNSimpleException):
+            updater.update_dns_records()
+
+        updater.update_dns_records()
+        assert api.updates == self.EXPECTED_UPDATES
+
+    def test_stalled_request_times_out(self, api, updater, monkeypatch):
+        monkeypatch.setattr(main_module, 'REQUEST_TIMEOUT_SECONDS', 0.1)
+        monkeypatch.setattr(main_module, 'MAX_RETRIES', 0)
+        api.delay = 0.5
+
+        with pytest.raises(requests.RequestException):
+            updater.update_dns_records()
 
 
 class TestLoadOrInitializeConfig:
@@ -373,6 +538,20 @@ class TestMain:
         mock_dns_updater_class.assert_called_once_with(mock_config)
         mock_updater_instance.update_dns_records.assert_called_once()
         mock_sleep.assert_not_called()
+    
+    @patch('main.load_or_initialize_config')
+    @patch('main.DNSUpdater')
+    @patch('time.sleep')
+    def test_main_survives_failed_update(self, mock_sleep, mock_dns_updater_class, mock_load_config):
+        """Test main function keeps running after an update raises."""
+        mock_load_config.return_value = {'update_frequency_seconds': 600}
+        mock_updater_instance = mock_dns_updater_class.return_value
+        mock_updater_instance.update_dns_records.side_effect = [Exception('Failed to fetch public IP.'), None]
+        mock_sleep.side_effect = [None, KeyboardInterrupt()]
+        
+        main()
+        
+        assert mock_updater_instance.update_dns_records.call_count == 2
     
     @patch('main.load_or_initialize_config')
     def test_main_config_load_failure(self, mock_load_config):

@@ -72,6 +72,11 @@ zones:
       - name: "home"   # → home.example.com
 ```
 
+## Error handling
+
+- DNSimple requests time out after 10 seconds. Timeouts, connection errors, rate limiting (429) and server errors (5xx) are retried up to 4 times with exponential backoff, honouring the `Retry-After` header when present.
+- If an update still fails, or the public IP can't be fetched, the error is logged and the update is attempted again after `update_frequency_seconds`.
+
 ## Troubleshooting
 
 - Verify `config/config.yml` contains correct DNSimple credentials and zone/record names.
