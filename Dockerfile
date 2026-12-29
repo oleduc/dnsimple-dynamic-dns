@@ -1,5 +1,8 @@
 # Use an official Python runtime as a parent image, based on Alpine
-FROM python:3.13-alpine
+FROM python:3.15-alpine
+
+# Pick up Alpine security fixes released since the base image was built
+RUN apk upgrade --no-cache
 
 # Set the working directory in the container
 WORKDIR /usr/src/app

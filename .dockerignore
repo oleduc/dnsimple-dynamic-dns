@@ -1,0 +1,10 @@
+# Keep credentials out of the image: .git can hold CI tokens, config holds the DNSimple API token
+.git
+config/
+config.yml
+
+.github
+.idea
+venv/
+**/__pycache__
+.pytest_cache
